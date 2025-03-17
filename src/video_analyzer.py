@@ -1,6 +1,9 @@
+import datetime
+
 import cv2
 import ntpath
 import numpy as np
+import requests
 from torchvision import transforms
 from ultralytics import YOLO
 from utilss.datasets import letterbox
@@ -10,46 +13,55 @@ import time
 from openpyxl import load_workbook
 import torch
 import torch.nn.functional as F
+import datetime
+import threading
 
-LABELS = {
-    0: "STANDING",
-    1: "WALKING",
-    2: "SITTING",
-    3: "LYING",
-    4: "NONE"} #,5: "CLAPPING_HANDS"
-
-# how many frames to skip while inferencing
-# configuring a higher value will result in better FPS (frames per rate), but accuracy might get impacted
-SKIP_FRAME_COUNT = 0
 
 # analyse the video
-def analyse_video(model_animal, model_human, lstm_classifier, video_path):
+def analyse_video(body):
+
+    LABELS = {
+        0: "STANDING",
+        1: "WALKING",
+        2: "SITTING",
+        3: "LYING",
+        4: "NONE"}
+
+    # how many frames to skip while inferencing
+    # configuring a higher value will result in better FPS (frames per rate), but accuracy might get impacted
+    SKIP_FRAME_COUNT = 0
+
+    model_animal = load_model_animal()
+    model_human = load_model_human()
+
+    # Load pretrained LSTM model from checkpoint file
+    lstm_classifier = ActionClassificationLSTM.load_from_checkpoint(
+        "C:/Users/semen/PycharmProjects/ComplexAnimalsPoseRecognition/src/lightning_logs/version_51/checkpoints/epoch=80-step=324.ckpt")
+    lstm_classifier.eval()
+
+    # Параметры анализа видео из запрос 1С
+    end_time = datetime.datetime.now() + datetime.timedelta(minutes=body["durationMonitorngMinutes"])
+
     # open the video
-    cap = cv2.VideoCapture(video_path)
-    # width of image frame
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    # height of image frame
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    # frames per second of the input video
+    cap = cv2.VideoCapture(body["cameraPath"])
     fps = int(cap.get(cv2.CAP_PROP_FPS))
+
     # total number of frames in the video
     tot_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    # video output codec
-    # fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-    # # extract the file name from video path
-    # file_name = ntpath.basename(video_path)
-    # # video writer
-    # vid_writer = cv2.VideoWriter('res_{}'.format(
-    #     file_name), fourcc, 30, (width, height))
-    # counter
     counter = 0
+    fps_time = 0
+
     # buffer to keep the output of detectron2 pose estimation
     buffer_window = []
     # start time
     start = time.time()
     label = None
+    response_list = []
+    human_founded = False
+
+    current_time = datetime.datetime.now()
     # iterate through the video
-    while cap.isOpened():
+    while cap.isOpened() and datetime.datetime.now() < end_time:
         # read the frame
         (ret, frame) = cap.read()
         # return if end of the video
@@ -59,12 +71,14 @@ def analyse_video(model_animal, model_human, lstm_classifier, video_path):
         # make a copy of the frame
         img = frame.copy()
 
-        if(counter % (SKIP_FRAME_COUNT+1) == 0):
+        if (counter % (SKIP_FRAME_COUNT+1) == 0):
             # predict pose estimation on the frame
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
             outputs_animal, frame = run_inference(model_animal, frame)
-            outputs_human, frame = run_inference(model_human, frame, False)
+            outputs_human = []
+            if not human_founded and body["humanControl"]:
+                outputs_human, frame = run_inference(model_human, frame, False)
 
             # filter the outputs with a good confidence score
             if len(outputs_animal) >= 1:
@@ -79,9 +93,11 @@ def analyse_video(model_animal, model_human, lstm_classifier, video_path):
                 frame = draw_keypoints(outputs_animal, frame, dataline)
 
                 # нарисуем человека
-                if len(outputs_human) >= 1:
+                if len(outputs_human) >= 1 and not human_founded:
                     human_data_line = []
                     frame = draw_keypoints(outputs_human, frame, human_data_line, 0)
+                    if len(human_data_line) > 10:
+                        human_founded = True
 
                 # input feature array for lstm
                 features = []
@@ -108,7 +124,7 @@ def analyse_video(model_animal, model_human, lstm_classifier, video_path):
                     buffer_window.pop(0)
                     buffer_window.append(features)
                     label = LABELS[pred_index.numpy()[0]]
-                    print("Label detected ", label)
+                    # print("Label detected ", label)
             else:
                 frame = frame[0].permute(1, 2, 0) * 255
                 frame = frame.cpu().numpy().astype(np.uint8)
@@ -117,22 +133,42 @@ def analyse_video(model_animal, model_human, lstm_classifier, video_path):
         if cv2.waitKey(10) & 0xFF == ord('q'):
             break
 
-    #     add predicted label into the frame
+        # add predicted label into the frame
         if label is not None:
             # cv2.putText(frame, 'Action: {}'.format(label),
             #            (int(width-400), height-50), cv2.FONT_HERSHEY_COMPLEX, 0.9, (102, 255, 255), 2)
             cv2.putText(frame,
                         'Action: {}'.format(label),
+                        (100, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (0, 255, 0), 2)
+
+            cv2.putText(frame, "FPS: {}".format((1.0 / (time.time() - fps_time))),
                         (10, 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (0, 255, 0), 2)
 
-        #increment counter
+        # increment counter
         counter += 1
+
+        response_list.append(label)
+        if datetime.datetime.now() > current_time + datetime.timedelta(seconds=body["frequencyMonitoringSeconds"]):
+
+            current_time = datetime.datetime.now()
+
+            # Запускаем фоновое задание
+            thread = threading.Thread(target=send_post_request,
+                                      args=(response_list.copy(), human_founded, body["dogID"]),
+                                      daemon=False)
+            thread.start()
+
+            response_list.clear()
+            human_founded = False
+
         # write the frame into the result video
         # vid_writer.write(img)
 
         frame = cv2.resize(frame, (640, 360))
         cv2.imshow('Pose estimation', frame)
+        fps_time = time.time()
         # compute the completion percentage
         percentage = int(counter*100/tot_frames)
         # return the completion percentage
@@ -142,6 +178,16 @@ def analyse_video(model_animal, model_human, lstm_classifier, video_path):
     analyze_done = time.time()
     print("Video processing finished in ", analyze_done - start)
 
+
+def send_post_request(action_list, human_founded, dogID):
+
+    moda = max(set(action_list), key=action_list.count)
+    response_dict = {"animal_action": moda,
+                     "human_founded": human_founded,
+                     "dogID": dogID}
+
+    response = requests.post('http://localhost/PedigreeDogKennel/hs/animal_action_recognition/v1/', json=response_dict)
+    print(response)
 
 def stream_video(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -196,26 +242,16 @@ def run_inference(model, image, make_resize=True):
         image = image.unsqueeze(0)  # torch.Size([1, 3, 567, 960])
 
     with torch.no_grad():
-         output = model(image, device="cuda", conf=0.15, iou=0.65)[0].keypoints.xy[0]
+         output = model(image, device="cuda", conf=0.15, iou=0.65, verbose=False)[0].keypoints.xy[0]
 
     return output, image
 
-
-model_animal = load_model_animal()
-model_human = load_model_human()
-
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-# Load pretrained LSTM model from checkpoint file
-lstm_classifier = ActionClassificationLSTM.load_from_checkpoint("C:/Users/semen/PycharmProjects/ComplexAnimalsPoseRecognition/src/lightning_logs/version_51/checkpoints/epoch=80-step=324.ckpt")
-lstm_classifier.eval()
-
-wb = load_workbook(r"C:\Users\semen\PycharmProjects\ComplexAnimalsPoseRecognition\test_data.xlsx")
-ws = wb.active
-
-data_path = "D:/dataset_animals_action/alone_animal_video_filtered/"
-# for row in ws.iter_rows(values_only=True):
-#     video_name = row[0]
-#     vid_path = data_path + video_name + ".mp4"
-
-analyse_video(model_animal, model_human, lstm_classifier, r"C:\Users\semen\Downloads\7754094873269.mp4")
+# wb = load_workbook(r"C:\Users\semen\PycharmProjects\ComplexAnimalsPoseRecognition\test_data.xlsx")
+# ws = wb.active
+#
+# data_path = "D:/dataset_animals_action/alone_animal_video_filtered/"
+# # for row in ws.iter_rows(values_only=True):
+# #     video_name = row[0]
+# #     vid_path = data_path + video_name + ".mp4"
+#
+# analyse_video(model_animal, model_human, lstm_classifier, r"C:\Users\semen\Downloads\7754094873269.mp4")
