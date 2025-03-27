@@ -18,7 +18,10 @@ import threading
 
 
 # analyse the video
-def analyse_video(body):
+def analyse_video(body, stop_event):
+
+    success = False
+    error_text = ""
 
     LABELS = {
         0: "STANDING",
@@ -61,122 +64,125 @@ def analyse_video(body):
 
     current_time = datetime.datetime.now()
     # iterate through the video
-    while cap.isOpened() and datetime.datetime.now() < end_time:
-        # read the frame
-        (ret, frame) = cap.read()
-        # return if end of the video
-        if ret == False:
-            break
 
-        # make a copy of the frame
-        img = frame.copy()
+    try:
+        while cap.isOpened() and datetime.datetime.now() < end_time and not stop_event.is_set():
+            # read the frame
+            (ret, frame) = cap.read()
+            # return if end of the video
+            if ret == False:
+                break
 
-        if (counter % (SKIP_FRAME_COUNT+1) == 0):
-            # predict pose estimation on the frame
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # make a copy of the frame
+            img = frame.copy()
 
-            outputs_animal, frame = run_inference(model_animal, frame)
-            outputs_human = []
-            if not human_founded and body["humanControl"]:
-                outputs_human, frame = run_inference(model_human, frame, False)
+            if (counter % (SKIP_FRAME_COUNT+1) == 0):
+                # predict pose estimation on the frame
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            # filter the outputs with a good confidence score
-            if len(outputs_animal) >= 1:
-                # pick only pose estimation results of the first person.
-                # actually, we expect only one person to be present in the video.
-                # draw the body joints on the person body
-                dataline = []
+                outputs_animal, frame = run_inference(model_animal, frame)
+                outputs_human = []
+                if not human_founded and body["humanControl"]:
+                    outputs_human, frame = run_inference(model_human, frame, False)
 
-                frame = frame[0].permute(1, 2, 0) * 255
-                frame = frame.cpu().numpy().astype(np.uint8)
-                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                frame = draw_keypoints(outputs_animal, frame, dataline)
+                # filter the outputs with a good confidence score
+                if len(outputs_animal) >= 1:
+                    # pick only pose estimation results of the first person.
+                    # actually, we expect only one person to be present in the video.
+                    # draw the body joints on the person body
+                    dataline = []
 
-                # нарисуем человека
-                if len(outputs_human) >= 1 and not human_founded:
-                    human_data_line = []
-                    frame = draw_keypoints(outputs_human, frame, human_data_line, 0)
-                    if len(human_data_line) > 10:
+                    frame = frame[0].permute(1, 2, 0) * 255
+                    frame = frame.cpu().numpy().astype(np.uint8)
+                    frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                    frame = draw_keypoints(outputs_animal, frame, dataline)
+
+                    # нарисуем человека
+                    if any(box.cls == 0 for box in outputs_human) and not human_founded:
                         human_founded = True
 
-                # input feature array for lstm
-                features = []
-                # add pose estimate results to the feature array
-                for i, row in enumerate(dataline):
-                    features.append(row[0])
-                    features.append(row[1])
+                    # input feature array for lstm
+                    features = []
+                    # add pose estimate results to the feature array
+                    for i, row in enumerate(dataline):
+                        features.append(row[0])
+                        features.append(row[1])
 
-                # append the feature array into the buffer
-                # not that max buffer size is 32 and buffer_window operates in a sliding window fashion
-                if len(buffer_window) < 24:
-                    buffer_window.append(features)
+                    # append the feature array into the buffer
+                    # not that max buffer size is 32 and buffer_window operates in a sliding window fashion
+                    if len(buffer_window) < 24:
+                        buffer_window.append(features)
+                    else:
+                        # convert input to tensor
+                        model_input = torch.Tensor(np.array(buffer_window, dtype=np.float32))
+                        # add extra dimension
+                        model_input = torch.unsqueeze(model_input, dim=0)
+                        # predict the action class using lstm
+                        y_pred = lstm_classifier(model_input)
+                        prob = F.softmax(y_pred, dim=1)
+                        # get the index of the max probability
+                        pred_index = prob.data.max(dim=1)[1]
+                        # pop the first value from buffer_window and add the new entry in FIFO fashion, to have a sliding window of size 32.
+                        buffer_window.pop(0)
+                        buffer_window.append(features)
+                        label = LABELS[pred_index.numpy()[0]]
+                        # print("Label detected ", label)
                 else:
-                    # convert input to tensor
-                    model_input = torch.Tensor(np.array(buffer_window, dtype=np.float32))
-                    # add extra dimension
-                    model_input = torch.unsqueeze(model_input, dim=0)
-                    # predict the action class using lstm
-                    y_pred = lstm_classifier(model_input)
-                    prob = F.softmax(y_pred, dim=1)
-                    # get the index of the max probability
-                    pred_index = prob.data.max(dim=1)[1]
-                    # pop the first value from buffer_window and add the new entry in FIFO fashion, to have a sliding window of size 32.
-                    buffer_window.pop(0)
-                    buffer_window.append(features)
-                    label = LABELS[pred_index.numpy()[0]]
-                    # print("Label detected ", label)
-            else:
-                frame = frame[0].permute(1, 2, 0) * 255
-                frame = frame.cpu().numpy().astype(np.uint8)
-                label = None
+                    frame = frame[0].permute(1, 2, 0) * 255
+                    frame = frame.cpu().numpy().astype(np.uint8)
+                    label = None
 
-        if cv2.waitKey(10) & 0xFF == ord('q'):
-            break
+            if cv2.waitKey(10) & 0xFF == ord('q'):
+                break
 
-        # add predicted label into the frame
-        if label is not None:
-            # cv2.putText(frame, 'Action: {}'.format(label),
-            #            (int(width-400), height-50), cv2.FONT_HERSHEY_COMPLEX, 0.9, (102, 255, 255), 2)
-            cv2.putText(frame,
-                        'Action: {}'.format(label),
-                        (100, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        (0, 255, 0), 2)
+            # add predicted label into the frame
+            if label is not None:
+                # cv2.putText(frame, 'Action: {}'.format(label),
+                #            (int(width-400), height-50), cv2.FONT_HERSHEY_COMPLEX, 0.9, (102, 255, 255), 2)
+                cv2.putText(frame,
+                            'Action: {}'.format(label),
+                            (100, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            (0, 255, 0), 2)
 
-            cv2.putText(frame, "FPS: {}".format((1.0 / (time.time() - fps_time))),
-                        (10, 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        (0, 255, 0), 2)
+                cv2.putText(frame, "FPS: {}".format((1.0 / (time.time() - fps_time))),
+                            (10, 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            (0, 255, 0), 2)
 
-        # increment counter
-        counter += 1
+            # increment counter
+            counter += 1
 
-        response_list.append(label)
-        if datetime.datetime.now() > current_time + datetime.timedelta(seconds=body["frequencyMonitoringSeconds"]):
+            response_list.append(label)
+            if datetime.datetime.now() > current_time + datetime.timedelta(seconds=body["frequencyMonitoringSeconds"]):
 
-            current_time = datetime.datetime.now()
+                current_time = datetime.datetime.now()
 
-            # Запускаем фоновое задание
-            thread = threading.Thread(target=send_post_request,
-                                      args=(response_list.copy(), human_founded, body["dogID"]),
-                                      daemon=False)
-            thread.start()
+                # Запускаем фоновое задание
+                thread = threading.Thread(target=send_post_request,
+                                          args=(response_list.copy(), human_founded, body["dogID"]),
+                                          daemon=False)
+                thread.start()
 
-            response_list.clear()
-            human_founded = False
+                response_list.clear()
+                human_founded = False
 
-        # write the frame into the result video
-        # vid_writer.write(img)
+            # write the frame into the result video
+            # vid_writer.write(img)
 
-        frame = cv2.resize(frame, (640, 360))
-        cv2.imshow('Pose estimation', frame)
-        fps_time = time.time()
-        # compute the completion percentage
-        percentage = int(counter*100/tot_frames)
-        # return the completion percentage
-        # yield "data:" + str(percentage) + "\n\n"
-    cap.release()
+            frame = cv2.resize(frame, (640, 360))
+            cv2.imshow('Pose estimation', frame)
+            fps_time = time.time()
+            # compute the completion percentage
+            percentage = int(counter*100/tot_frames)
+            # return the completion percentage
+            # yield "data:" + str(percentage) + "\n\n"
+        cap.release()
 
-    analyze_done = time.time()
-    print("Video processing finished in ", analyze_done - start)
+        if datetime.datetime.now() >= end_time:
+            success = True
+    except Exception as e:
+        error_text = e
+
+    send_result_message(success, error_text, body["dogID"])
 
 
 def send_post_request(action_list, human_founded, dogID):
@@ -188,6 +194,18 @@ def send_post_request(action_list, human_founded, dogID):
 
     response = requests.post('http://localhost/PedigreeDogKennel/hs/animal_action_recognition/v1/', json=response_dict)
     print(response)
+
+
+def send_result_message(success, error_text, dogID):
+
+    response_dict = {"dogID": dogID,
+                     "success": success,
+                     "error_text": error_text}
+
+    response = requests.post('http://localhost/PedigreeDogKennel/hs/animal_action_recognition/results/',
+                             json=response_dict)
+    print(response)
+
 
 def stream_video(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -220,7 +238,7 @@ def load_model_animal():
 
 def load_model_human():
 
-    model = YOLO(r"C:\Users\semen\PycharmProjects\ComplexAnimalsPoseRecognition\yolo11n-pose.pt")
+    model = YOLO(r"C:\Users\semen\PycharmProjects\ComplexAnimalsPoseRecognition\yolo11n.pt")
 
     # Put in inference mode
     model.float().eval()
@@ -242,7 +260,10 @@ def run_inference(model, image, make_resize=True):
         image = image.unsqueeze(0)  # torch.Size([1, 3, 567, 960])
 
     with torch.no_grad():
-         output = model(image, device="cuda", conf=0.15, iou=0.65, verbose=False)[0].keypoints.xy[0]
+        if make_resize:
+            output = model(image, device="cuda", conf=0.15, iou=0.65, verbose=False)[0].keypoints.xy[0]
+        else:
+            output = model(image, device="cuda", conf=0.15, iou=0.65, verbose=False)[0].boxes
 
     return output, image
 
