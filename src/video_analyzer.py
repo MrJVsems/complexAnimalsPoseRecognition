@@ -1,3 +1,4 @@
+import base64
 import datetime
 
 import cv2
@@ -18,7 +19,7 @@ import threading
 
 
 # analyse the video
-def analyse_video(body, stop_event):
+def analyse_video(body, stop_event, photo_event):
 
     success = False
     error_text = ""
@@ -150,8 +151,21 @@ def analyse_video(body, stop_event):
 
             # increment counter
             counter += 1
+            print((time.time() - fps_time) * 1000)
+            print(1.0 / (time.time() - fps_time))
 
             response_list.append(label)
+
+            if photo_event.is_set():
+                photo_event.clear()
+                # Запускаем фоновое задание
+                thread = threading.Thread(target=send_photo,
+                                          args=(response_list.copy(), body["dogID"], frame),
+                                          daemon=False)
+                thread.start()
+
+                response_list.clear()
+
             if datetime.datetime.now() > current_time + datetime.timedelta(seconds=body["frequencyMonitoringSeconds"]):
 
                 current_time = datetime.datetime.now()
@@ -192,7 +206,7 @@ def send_post_request(action_list, human_founded, dogID):
                      "human_founded": human_founded,
                      "dogID": dogID}
 
-    response = requests.post('http://localhost/PedigreeDogKennel/hs/animal_action_recognition/v1/', json=response_dict)
+    response = requests.post('http://AdminHTTP:1@localhost/PedigreeDogKennel/hs/animal_action_recognition/v1/', json=response_dict)
     print(response)
 
 
@@ -202,10 +216,26 @@ def send_result_message(success, error_text, dogID):
                      "success": success,
                      "error_text": error_text}
 
-    response = requests.post('http://localhost/PedigreeDogKennel/hs/animal_action_recognition/results/',
+    response = requests.post('http://AdminHTTP:1@localhost/PedigreeDogKennel/hs/animal_action_recognition/results/',
                              json=response_dict)
     print(response)
 
+def send_photo(action_list, dogID, frame):
+
+    moda = max(set(action_list), key=action_list.count)
+
+    _, buffer = cv2.imencode('.jpg', frame)
+
+    # Преобразуем в base64
+    img_base64 = base64.b64encode(buffer).decode('utf-8')
+
+    response_dict = {"animal_action": moda,
+                     "dogID": dogID,
+                     "photo": img_base64}
+
+    response = requests.post('http://AdminHTTP:1@localhost/PedigreeDogKennel/hs/animal_action_recognition/photo/',
+                             json=response_dict)
+    print(response)
 
 def stream_video(video_path):
     cap = cv2.VideoCapture(video_path)
