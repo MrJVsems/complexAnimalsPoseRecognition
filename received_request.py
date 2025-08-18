@@ -16,6 +16,7 @@ import numpy as np
 from src.AIAssistant import ai_assistant
 import src.document_recognizer as document_recognizer
 
+
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
 app.config['RESTFUL_JSON'] = {'ensure_ascii': False}
@@ -53,6 +54,7 @@ class ThreadManager:
 
 
 manager = ThreadManager()
+
 
 class Quote(Resource):
     def post(self, id=0):
@@ -215,6 +217,7 @@ api.add_resource(QuoteStop, "/stop_monitoring")
 api.add_resource(QuotePhoto, "/take_photo")
 api.add_resource(QuoteAIAssistant, "/ai_help")
 api.add_resource(QuoteRecognize, "/recognize", "/recognize/", "/recognize/<int:id>")
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000, debug=False)

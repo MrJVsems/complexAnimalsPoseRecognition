@@ -296,13 +296,3 @@ def run_inference(model, image, make_resize=True):
             output = model(image, device="cuda", conf=0.15, iou=0.65, verbose=False)[0].boxes
 
     return output, image
-
-# wb = load_workbook(r"C:\Users\semen\PycharmProjects\ComplexAnimalsPoseRecognition\test_data.xlsx")
-# ws = wb.active
-#
-# data_path = "D:/dataset_animals_action/alone_animal_video_filtered/"
-# # for row in ws.iter_rows(values_only=True):
-# #     video_name = row[0]
-# #     vid_path = data_path + video_name + ".mp4"
-#
-# analyse_video(model_animal, model_human, lstm_classifier, r"C:\Users\semen\Downloads\7754094873269.mp4")
